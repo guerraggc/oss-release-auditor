@@ -1,0 +1,59 @@
+---
+name: oss-release-auditor
+description: Review a small open-source repository before a release by checking visible evidence for its README, license, contribution guide, changelog, tests, CI, version, security policy, and code of conduct. Use when someone asks whether an OSS repository looks prepared to publish or wants a practical release-readiness checklist. Supports English, Spanish, and Simplified Chinese; does not certify legal or technical quality.
+license: MIT
+compatibility: Requires Python 3.10+, local shell access, and the companion oss-release-auditor CLI installed. Intended for Claude Code and other shell-enabled Agent Skills hosts.
+metadata:
+  author: guerraggc
+  version: "0.1.0"
+---
+
+# OSS Release Auditor
+
+## Purpose and safety
+
+Use the companion `oss-release-auditor` command to gather file-based evidence about a repository's release preparation. This Skill guides the review; the CLI performs the checks.
+
+- Ask for the target repository path if the user has not supplied one.
+- This is a read-only audit. Do not edit, install, build, or run code from the target repository.
+- Do not claim tests or CI passed. The tool only detects recognizable files.
+- Do not claim a license is legally valid or OSI-approved. The tool only detects a license filename.
+- Explain uncertainty, unusual repository layouts, and each finding's supporting path.
+- Do not publish, commit, open a pull request, or change repository settings.
+
+## Workflow
+
+1. Identify the repository path and the user's preferred report language. If not specified, answer in the language of the conversation (`en`, `es`, or `zh`).
+2. Confirm the path is the repository the user meant. Do not inspect unrelated directories.
+3. Check that `oss-release-auditor` is available. If it is missing, explain how to install the companion project from its root with `python -m pip install .`; do not silently substitute a different tool.
+4. Run the CLI with the repository path and selected language, using Markdown unless the user asks for JSON:
+
+   ```sh
+   oss-release-auditor "/path/to/repository" --language en --format markdown
+   ```
+
+   Use `es` for Spanish or `zh` for Simplified Chinese. On Windows, quote paths containing spaces and use the same CLI syntax in PowerShell.
+
+5. Summarize the counts and findings. For every finding, include its evidence path or say that none was found.
+6. Separate detected evidence from quality judgments. Suggest concrete next steps, but do not modify the repository unless the user separately asks for those edits.
+
+## Report interpretation
+
+- `present` / `presente` / `已发现`: a recognized file or simple text pattern was found.
+- `missing` / `faltante` / `未发现`: the scanner did not find a recognized filename or pattern. A valid project may use a different convention.
+- A test file is not proof that tests pass.
+- A CI configuration file is not proof that CI is active or passing.
+- A license file is not proof of legal suitability or OSI approval.
+- This checklist is not a security review or release certification.
+
+## English response
+
+Present the report as a practical checklist. Clearly state that the audit inspected visible files and simple text patterns only. Recommend that the maintainer manually review the license, run their own tests and CI, and confirm release artifacts before publishing.
+
+## Respuesta en español
+
+Presenta el informe como una lista práctica. Explica que la revisión solo inspeccionó archivos visibles y patrones de texto simples. Recomienda que la persona responsable revise manualmente la licencia, ejecute sus propias pruebas y CI, y confirme los artefactos antes de publicar.
+
+## 中文回复
+
+将报告整理为实用清单。明确说明本次检查只查看了可见文件和简单文本模式。建议维护者手动审阅许可证、运行自己的测试和 CI，并在发布前确认发布文件。
