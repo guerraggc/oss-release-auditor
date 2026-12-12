@@ -1,0 +1,340 @@
+"""A small, read-only and dependency-free open-source release audit CLI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One observable repository signal; presence does not imply quality."""
+
+    key: str
+    status: str
+    evidence: tuple[str, ...]
+
+
+TEXT = {
+    "en": {
+        "title": "Open-source release evidence audit",
+        "repo": "Repository",
+        "summary": "Summary",
+        "findings": "Findings",
+        "present": "present",
+        "missing": "missing",
+        "checks": "checks",
+        "found": "evidence found",
+        "not_found": "no matching evidence found",
+        "readme": "README or project overview",
+        "license": "License file",
+        "contributing": "Contribution guide",
+        "changelog": "Changelog or release notes",
+        "tests": "Test files or test directory",
+        "ci": "Continuous integration configuration",
+        "version": "Version declaration in a common manifest",
+        "security": "Security policy",
+        "conduct": "Code of conduct",
+        "caveat": (
+            "This report checks for visible files and simple text patterns only. "
+            "It does not execute repository code, verify that tests pass, validate "
+            "the legal meaning of a license, or certify release readiness."
+        ),
+        "bad_root": "Repository path does not exist or is not a directory:",
+        "write_error": "Could not write report:",
+    },
+    "es": {
+        "title": "Revisión de evidencias para publicar un proyecto open source",
+        "repo": "Repositorio",
+        "summary": "Resumen",
+        "findings": "Hallazgos",
+        "present": "presente",
+        "missing": "faltante",
+        "checks": "revisiones",
+        "found": "se encontró evidencia",
+        "not_found": "no se encontró evidencia coincidente",
+        "readme": "README o descripción del proyecto",
+        "license": "Archivo de licencia",
+        "contributing": "Guía para contribuir",
+        "changelog": "Historial de cambios o notas de versión",
+        "tests": "Archivos de prueba o carpeta de pruebas",
+        "ci": "Configuración de integración continua",
+        "version": "Declaración de versión en un manifiesto común",
+        "security": "Política de seguridad",
+        "conduct": "Código de conducta",
+        "caveat": (
+            "Este informe solo revisa archivos visibles y patrones de texto simples. "
+            "No ejecuta código del repositorio, no confirma que las pruebas pasen, "
+            "no valida el significado legal de una licencia ni certifica que el "
+            "proyecto esté listo para publicarse."
+        ),
+        "bad_root": "La ruta del repositorio no existe o no es una carpeta:",
+        "write_error": "No se pudo guardar el informe:",
+    },
+    "zh": {
+        "title": "开源项目发布证据检查",
+        "repo": "代码库",
+        "summary": "摘要",
+        "findings": "检查结果",
+        "present": "已发现",
+        "missing": "未发现",
+        "checks": "项检查",
+        "found": "已找到证据",
+        "not_found": "未找到匹配的证据",
+        "readme": "README 或项目说明",
+        "license": "许可证文件",
+        "contributing": "贡献指南",
+        "changelog": "更新日志或发布说明",
+        "tests": "测试文件或测试目录",
+        "ci": "持续集成配置",
+        "version": "常见清单文件中的版本声明",
+        "security": "安全政策",
+        "conduct": "行为准则",
+        "caveat": (
+            "此报告只检查可见文件和简单文本模式。它不会执行代码库中的代码，"
+            "不会确认测试是否通过，不会验证许可证的法律含义，也不会认证项目已可发布。"
+        ),
+        "bad_root": "代码库路径不存在或不是目录：",
+        "write_error": "无法写入报告：",
+    },
+}
+
+
+def _files_at_root(root: Path) -> dict[str, Path]:
+    """Map case-folded root file names to their paths."""
+    try:
+        return {p.name.casefold(): p for p in root.iterdir() if p.is_file()}
+    except OSError:
+        return {}
+
+
+def _pick_root_file(files: dict[str, Path], names: tuple[str, ...]) -> Path | None:
+    for name in names:
+        found = files.get(name.casefold())
+        if found is not None:
+            return found
+    return None
+
+
+def _finding(key: str, paths: list[Path], root: Path) -> Finding:
+    evidence = tuple(sorted({p.relative_to(root).as_posix() for p in paths}))
+    return Finding(key=key, status="present" if evidence else "missing", evidence=evidence)
+
+
+def _test_evidence(root: Path) -> list[Path]:
+    patterns = (
+        re.compile(r"^test_.*\.py$", re.IGNORECASE),
+        re.compile(r".*_test\.(py|go|rs)$", re.IGNORECASE),
+        re.compile(r".*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)$", re.IGNORECASE),
+    )
+    skipped = {
+        ".git", ".venv", "venv", "env", "node_modules", "dist", "build",
+        "target", ".tox", ".mypy_cache", ".pytest_cache", "__pycache__",
+    }
+    matches: list[Path] = []
+    try:
+        for current, dirs, names in os.walk(root, topdown=True, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in skipped]
+            base = Path(current)
+            for name in names:
+                if any(pattern.fullmatch(name) for pattern in patterns):
+                    matches.append(base / name)
+                    if len(matches) >= 20:
+                        return matches
+    except OSError:
+        return matches
+    return matches
+
+
+def _version_evidence(root: Path, files: dict[str, Path]) -> list[Path]:
+    candidates = (
+        "pyproject.toml", "setup.cfg", "setup.py", "package.json", "Cargo.toml",
+        "composer.json", "pom.xml",
+    )
+    # These patterns only establish that a familiar version field is written down.
+    patterns = (
+        re.compile(r"^\s*version\s*=\s*[^#\s]", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"[\"']version[\"']\s*:\s*[\"'][^\"']+[\"']", re.IGNORECASE),
+        re.compile(r"<version>\s*[^<\s]+\s*</version>", re.IGNORECASE),
+    )
+    found: list[Path] = []
+    for name in candidates:
+        path = files.get(name.casefold())
+        if path is None:
+            continue
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")[:1_000_000]
+        except OSError:
+            continue
+        if any(pattern.search(content) for pattern in patterns):
+            found.append(path)
+    return found
+
+
+def audit(root: Path) -> list[Finding]:
+    """Inspect a repository without importing or executing its files."""
+    root = root.resolve()
+    files = _files_at_root(root)
+    checks: list[Finding] = []
+
+    checks.append(_finding("readme", [p for p in [
+        _pick_root_file(files, ("README.md", "README.rst", "README.txt", "README"))
+    ] if p], root))
+    checks.append(_finding("license", [p for p in [
+        _pick_root_file(files, ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", "COPYING.md"))
+    ] if p], root))
+    checks.append(_finding("contributing", [p for p in [
+        _pick_root_file(files, ("CONTRIBUTING.md", "CONTRIBUTING.rst", "CONTRIBUTING.txt")),
+        (root / ".github" / "CONTRIBUTING.md")
+        if (root / ".github" / "CONTRIBUTING.md").is_file() else None,
+    ] if p], root))
+    checks.append(_finding("changelog", [p for p in [
+        _pick_root_file(files, (
+            "CHANGELOG.md", "CHANGELOG.rst", "CHANGELOG.txt", "CHANGES.md",
+            "HISTORY.md", "RELEASE_NOTES.md",
+        ))
+    ] if p], root))
+    checks.append(_finding("tests", _test_evidence(root), root))
+
+    ci_candidates = [
+        root / ".gitlab-ci.yml", root / ".travis.yml", root / "Jenkinsfile",
+        root / "azure-pipelines.yml", root / ".circleci" / "config.yml",
+        root / ".circleci" / "config.yaml",
+    ]
+    workflow_dir = root / ".github" / "workflows"
+    if workflow_dir.is_dir():
+        try:
+            ci_candidates.extend(
+                p for p in workflow_dir.iterdir()
+                if p.is_file() and p.suffix.casefold() in {".yml", ".yaml"}
+            )
+        except OSError:
+            pass
+    checks.append(_finding("ci", [p for p in ci_candidates if p.is_file()], root))
+    checks.append(_finding("version", _version_evidence(root, files), root))
+    checks.append(_finding("security", [p for p in [
+        _pick_root_file(files, ("SECURITY.md", "SECURITY.rst", "SECURITY.txt"))
+    ] if p], root))
+    checks.append(_finding("conduct", [p for p in [
+        _pick_root_file(files, (
+            "CODE_OF_CONDUCT.md", "CODE_OF_CONDUCT.rst", "CODE_OF_CONDUCT.txt",
+        ))
+    ] if p], root))
+    return checks
+
+
+def _markdown_report(root: Path, findings: list[Finding], language: str) -> str:
+    words = TEXT[language]
+    present_count = sum(f.status == "present" for f in findings)
+    missing_count = len(findings) - present_count
+    lines = [
+        f"# {words['title']}",
+        "",
+        f"**{words['repo']}:** `{root}`",
+        "",
+        f"## {words['summary']}",
+        "",
+        f"- {words['present'].capitalize()}: {present_count}/{len(findings)} {words['checks']}",
+        f"- {words['missing'].capitalize()}: {missing_count}/{len(findings)} {words['checks']}",
+        "",
+        f"## {words['findings']}",
+        "",
+    ]
+    for finding in findings:
+        label = words[finding.key]
+        status = words[finding.status]
+        detail = words["found"] if finding.evidence else words["not_found"]
+        lines.append(f"- **{label}: {status}.** {detail}.")
+        for path in finding.evidence:
+            lines.append(f"  - `{path}`")
+    lines.extend(["", f"> {words['caveat']}", ""])
+    return "\n".join(lines)
+
+
+def _json_report(root: Path, findings: list[Finding], language: str) -> str:
+    present_count = sum(f.status == "present" for f in findings)
+    payload = {
+        "repository": str(root),
+        "language": language,
+        "summary": {
+            "present": present_count,
+            "missing": len(findings) - present_count,
+            "total": len(findings),
+        },
+        "findings": [asdict(f) for f in findings],
+        "limitations": {
+            "en": [
+                "Static file and text-pattern checks only.",
+                "Repository code is not executed.",
+                "Presence does not establish quality or successful tests.",
+                "License contents are not legally validated.",
+            ],
+            "es": [
+                "Solo se revisan archivos y patrones de texto estáticos.",
+                "No se ejecuta el código del repositorio.",
+                "La presencia no demuestra calidad ni que las pruebas pasen.",
+                "No se valida legalmente el contenido de la licencia.",
+            ],
+            "zh": [
+                "仅检查静态文件和文本模式。",
+                "不会执行代码库中的代码。",
+                "发现文件不代表内容合格或测试已通过。",
+                "不会对许可证内容进行法律验证。",
+            ],
+        },
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="oss-release-auditor",
+        description="Check visible release-readiness evidence without executing repository code.",
+    )
+    parser.add_argument("repository", nargs="?", default=".", help="repository directory (default: current directory)")
+    parser.add_argument("--language", choices=("en", "es", "zh"), default="en", help="report language")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="report format")
+    parser.add_argument("--output", help="write report to this path instead of standard output")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    root = Path(args.repository).expanduser()
+    if not root.exists() or not root.is_dir():
+        print(f"{TEXT[args.language]['bad_root']} {root}", file=sys.stderr)
+        return 2
+
+    findings = audit(root)
+    report = (
+        _json_report(root.resolve(), findings, args.language)
+        if args.format == "json"
+        else _markdown_report(root.resolve(), findings, args.language)
+    )
+    if args.output:
+        try:
+            destination = Path(args.output).expanduser()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(report, encoding="utf-8")
+        except OSError as exc:
+            print(f"{TEXT[args.language]['write_error']} {exc}", file=sys.stderr)
+            return 2
+    else:
+        stream = sys.stdout
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+        stream.write(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
